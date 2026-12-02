@@ -14,6 +14,7 @@ public sealed partial class DiskCleanupPage : Page
     {
         Vm = App.Services.GetRequiredService<CleanupViewModel>();
         InitializeComponent();
+        Unloaded += (_, _) => Vm.Dispose();
     }
 
     private void OpenLargeFolder_Click(object sender, RoutedEventArgs e)

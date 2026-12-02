@@ -122,7 +122,7 @@ public partial class LargeFileVm : ObservableObject
 }
 
 /// <summary>磁盘清理页 VM：常规清理 / 微信 / QQ / 大文件 四个标签页。</summary>
-public partial class CleanupViewModel : ObservableObject
+public partial class CleanupViewModel : ObservableObject, IDisposable
 {
     private readonly ICleanupService _cleanup;
     private readonly IImScanService _im;
@@ -138,6 +138,7 @@ public partial class CleanupViewModel : ObservableObject
     // 删除链路取消源：三个删除服务均为逐文件检查 ct（break 返回部分结果），此前 VM 传 None 接不上
     private CancellationTokenSource? _ctsImDelete;
     private CancellationTokenSource? _ctsLargeDelete;
+    private bool _disposed;
 
     public ObservableCollection<CleanTargetVm> RegularTargets { get; } = new();
 
@@ -210,6 +211,7 @@ public partial class CleanupViewModel : ObservableObject
         try
         {
             var drives = await _large.GetFixedDrivesAsync().ConfigureAwait(true);
+            if (_disposed) return;
             Drives.Clear();
             foreach (var d in drives) Drives.Add(d);
             HasDrives = Drives.Count > 0;
@@ -263,7 +265,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task ScanRegularAsync()
     {
-        if (IsRegularBusy) return;
+        if (_disposed || IsRegularBusy) return;
         IsRegularBusy = true;
         RegularProgress = 0;
         RegularStatus = "正在扫描…";
@@ -274,6 +276,7 @@ public partial class CleanupViewModel : ObservableObject
             var targets = RegularTargets.Select(t => t.Def).ToList();
             var progress = new Progress<CleanScanTarget>(t =>
             {
+                if (_disposed) return;
                 var vm = RegularTargets.FirstOrDefault(x => x.Def.Id == t.Def.Id);
                 if (vm != null)
                 {
@@ -286,6 +289,7 @@ public partial class CleanupViewModel : ObservableObject
             });
             RegularProgress = 0;
             await _cleanup.ScanAsync(targets, progress, _ctsRegular.Token).ConfigureAwait(true);
+            if (_disposed) return;
             UpdateRegularSelected();
             RegularStatus = "扫描完成，请确认要清理的项目后点击“开始清理”。";
         }
@@ -310,7 +314,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task CleanRegularAsync()
     {
-        if (IsRegularBusy) return;
+        if (_disposed || IsRegularBusy) return;
         var selected = RegularTargets.Where(t => t.IsSelected && t.IsScanned).ToList();
         if (selected.Count == 0) return;
         IsRegularBusy = true;
@@ -323,8 +327,12 @@ public partial class CleanupViewModel : ObservableObject
         {
             // 必须携带扫描结果：回收站目标依赖 SizeBytes 判断空/非空，传零值会被误判“已是空的”直接跳过（历史 bug）
             var scan = selected.Select(vm => vm.LastScan ?? new CleanScanTarget(vm.Def, 0, 0)).ToList();
-            var log = new Progress<string>(line => RegularResult = line);
+            var log = new Progress<string>(line =>
+            {
+                if (!_disposed) RegularResult = line;
+            });
             var report = await _cleanup.CleanAsync(scan, DeleteToRecycleBin, log, _ctsRegular.Token).ConfigureAwait(true);
+            if (_disposed) return;
             completion = $"清理完成：{report.ToSummary()}" +
                          (DeleteToRecycleBin && report.FreedBytes > 0 ? "（已移入回收站，清空回收站后才真正释放磁盘空间）" : "");
             RegularStatus = completion;
@@ -344,7 +352,7 @@ public partial class CleanupViewModel : ObservableObject
         finally { IsRegularBusy = false; }
         // 重扫必须等 busy 复位后执行：ScanRegularAsync 有 busy 保护，内联 await 会被静默跳过
         // （历史 bug：清理后列表不刷新，仍显示清理前大小，观感“没清理”）
-        if (succeeded)
+        if (succeeded && !_disposed)
         {
             await ScanRegularAsync().ConfigureAwait(true);
             // 重扫会改写 RegularStatus：若重扫顺利结束（“扫描完成…”），回写清理结果，
@@ -377,7 +385,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task ScanWeChatAsync()
     {
-        if (IsWeChatBusy) return;
+        if (_disposed || IsWeChatBusy) return;
         IsWeChatBusy = true;
         WeChatFiles.Clear();
         WeChatStatus = "正在扫描微信目录…";
@@ -386,6 +394,7 @@ public partial class CleanupViewModel : ObservableObject
         try
         {
             var files = await _im.ScanWeChatAsync(ParseDays(_imOldDaysText), _ctsWeChat.Token).ConfigureAwait(true);
+            if (_disposed) return;
             // 扫描服务取消时是 break 返回部分结果而非抛 OCE：这里如实报取消，避免误标“扫描完成”
             if (_ctsWeChat.IsCancellationRequested) { WeChatStatus = "扫描已取消（以下为中止前已找到的部分结果）。"; return; }
             WeChatFiles = new ObservableCollection<ImFileVm>(BuildGroupedRows(files, "微信", OnImRowSelectionChanged));
@@ -408,7 +417,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task ScanQqAsync()
     {
-        if (IsQqBusy) return;
+        if (_disposed || IsQqBusy) return;
         IsQqBusy = true;
         QqFiles.Clear();
         QqStatus = "正在扫描 QQ 目录…";
@@ -417,6 +426,7 @@ public partial class CleanupViewModel : ObservableObject
         try
         {
             var files = await _im.ScanQQAsync(ParseDays(_imOldDaysText), _ctsQq.Token).ConfigureAwait(true);
+            if (_disposed) return;
             if (_ctsQq.IsCancellationRequested) { QqStatus = "扫描已取消（以下为中止前已找到的部分结果）。"; return; }
             QqFiles = new ObservableCollection<ImFileVm>(BuildGroupedRows(files, "QQ", OnImRowSelectionChanged));
             UpdateImSelected();
@@ -511,7 +521,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task DeleteImAsync()
     {
-        if (_imDeleteBusy) return;
+        if (_disposed || _imDeleteBusy) return;
         var paths = WeChatFiles.Where(x => x.IsSelected && !x.IsHeader).Select(x => x.Item.Path)
             .Concat(QqFiles.Where(x => x.IsSelected && !x.IsHeader).Select(x => x.Item.Path)).ToList();
         if (paths.Count == 0) return;
@@ -521,6 +531,7 @@ public partial class CleanupViewModel : ObservableObject
             _ctsImDelete?.Dispose();
             _ctsImDelete = new CancellationTokenSource(); // 每次执行重建，防上轮取消状态残留
             var (ok, failed, freed) = await _im.DeleteAsync(paths, DeleteToRecycleBin, _ctsImDelete.Token).ConfigureAwait(true);
+            if (_disposed) return;
             bool canceled = _ctsImDelete.IsCancellationRequested; // 服务逐文件 break 不抛 OCE，需显式判定
             var mode = DeleteToRecycleBin ? "（已移入回收站）" : "（已永久删除）";
             var status = canceled
@@ -536,6 +547,7 @@ public partial class CleanupViewModel : ObservableObject
             QqStatus = "";
             // 先重扫刷新列表（内部会写扫描状态），再回写删除结果，避免“删除完成/已取消”提示被覆盖
             await ScanWeChatAsync().ConfigureAwait(true);
+            if (_disposed) return;
             _ = ScanQqAsync();
             WeChatStatus = status;
         }
@@ -551,7 +563,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task ScanLargeAsync()
     {
-        if (IsLargeBusy || !HasDrives) return;
+        if (_disposed || IsLargeBusy || !HasDrives) return;
         IsLargeBusy = true;
         LargeFiles.Clear();
         LargeStatus = "正在扫描（大分区可能需要 1-2 分钟）…";
@@ -562,6 +574,7 @@ public partial class CleanupViewModel : ObservableObject
             var drive = Drives.ElementAtOrDefault(DriveIndex);
             if (drive == default) return;
             var files = await _large.ScanAsync(drive, ParseInt(_largeMinMbText, 100), _ctsLarge.Token).ConfigureAwait(true);
+            if (_disposed) return;
             if (_ctsLarge.IsCancellationRequested) { LargeStatus = "扫描已取消（以下为中止前已找到的部分结果）。"; return; }
             LargeFiles = new ObservableCollection<LargeFileVm>(files.Take(200).Select(f => new LargeFileVm(f)));
             UpdateLargeSelected();
@@ -612,7 +625,7 @@ public partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task DeleteLargeAsync()
     {
-        if (_largeDeleteBusy) return;
+        if (_disposed || _largeDeleteBusy) return;
         var paths = LargeFiles.Where(x => x.IsSelected).Select(x => x.Item.Path).ToList();
         if (paths.Count == 0) return;
         _largeDeleteBusy = true;
@@ -621,6 +634,7 @@ public partial class CleanupViewModel : ObservableObject
             _ctsLargeDelete?.Dispose();
             _ctsLargeDelete = new CancellationTokenSource(); // 每次执行重建，防上轮取消状态残留
             var (ok, failed, freed) = await _large.DeleteAsync(paths, DeleteToRecycleBin, _ctsLargeDelete.Token).ConfigureAwait(true);
+            if (_disposed) return;
             bool canceled = _ctsLargeDelete.IsCancellationRequested; // 服务逐文件 break 不抛 OCE，需显式判定
             var tail = canceled ? "）" : "";
             LargeStatus = (canceled
@@ -660,6 +674,24 @@ public partial class CleanupViewModel : ObservableObject
         }
         catch { }
         return false;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _ctsRegular?.Cancel();
+        _ctsWeChat?.Cancel();
+        _ctsQq?.Cancel();
+        _ctsLarge?.Cancel();
+        _ctsImDelete?.Cancel();
+        _ctsLargeDelete?.Cancel();
+
+        RegularTargets.Clear();
+        WeChatFiles.Clear();
+        QqFiles.Clear();
+        LargeFiles.Clear();
+        Drives.Clear();
     }
 
     [RelayCommand]
